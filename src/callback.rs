@@ -1,4 +1,4 @@
-use pyo3::{pyclass, pymethods, types::PyDict, Bound, PyAny, PyResult};
+use pyo3::{Bound, PyAny, PyResult, pyclass, pymethods, types::PyDict};
 
 #[pyclass]
 pub(crate) struct Receive {}
