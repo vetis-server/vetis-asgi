@@ -1,7 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![deny(missing_docs)]
 use cel::Context;
-use http::{HeaderValue, StatusCode, header::LOCATION};
+use http::{HeaderValue, StatusCode};
+use http_body_util::BodyExt as _;
 use serde::{Deserialize, Serialize};
 use vetis::{
     Request, Response, Str, ToCompactString as _, VetisFutureResult, VetisHook, VetisResult,
@@ -13,21 +14,18 @@ use vetis::{
 mod callback;
 mod tests;
 mod worker;
+mod worker_pool;
 
 /// Builder for creating `AsgiHookConfig` instances.
 #[derive(Deserialize)]
 pub struct AsgiHookConfigBuilder<'a> {
     matcher: Option<Box<dyn MatcherConfig>>,
+    directory: &'a str,
     target: &'a str,
-    code: &'a str,
 }
 
 impl<'a> AsgiHookConfigBuilder<'a> {
-    /// Allow set a matcher
-    ///
-    /// # Returns
-    ///
-    /// * `Self` - The builder.
+    /// Set a request matcher.
     pub fn matcher<M>(mut self, matcher: M) -> Self
     where
         M: MatcherConfig + Send + Sync + 'static,
@@ -36,75 +34,50 @@ impl<'a> AsgiHookConfigBuilder<'a> {
         self
     }
 
-    /// Allow set redirection target.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - Asgiect to this uri
-    ///
-    /// # Returns
-    ///
-    /// * `Self` - The builder.
+    /// Set the Python import directory added to `sys.path` by each worker.
+    pub fn directory(mut self, directory: &'a str) -> Self {
+        self.directory = directory;
+        self
+    }
+
+    /// Set the ASGI application as `module:callable` (for example `myapp:app`).
     pub fn target(mut self, target: &'a str) -> Self {
         self.target = target;
         self
     }
 
-    /// Allow set redirect code.
-    ///
-    /// # Arguments
-    ///
-    /// * `code` - How to redirect
-    ///
-    /// # Returns
-    ///
-    /// * `Self` - The builder.
-    pub fn code(mut self, code: &'a str) -> Self {
-        self.code = code;
-        self
-    }
-
-    /// Build the `AsgiHookConfig` with the configured settings.
-    ///
-    /// # Returns
-    ///
-    /// * `VetisResult<AsgiHookConfig>` - The `AsgiHookConfig` with the configured settings.
+    /// Build and validate the hook configuration.
     pub fn build(self) -> VetisResult<AsgiHookConfig> {
-        if self
-            .target
-            .is_empty()
-        {
+        if self.directory.is_empty() {
             return Err(VetisError::config(ConfigError::Hook(
-                "Target cannot be empty".to_compact_string(),
+                "Directory cannot be empty".to_compact_string(),
             )));
         }
-
+        if self.target.is_empty() || !self.target.contains(':') {
+            return Err(VetisError::config(ConfigError::Hook(
+                "Target must use the module:callable form".to_compact_string(),
+            )));
+        }
         Ok(AsgiHookConfig {
             matcher: self.matcher,
-            target: self
-                .target
-                .to_compact_string(),
-            code: self
-                .code
-                .to_compact_string(),
+            directory: self.directory.to_compact_string(),
+            target: self.target.to_compact_string(),
         })
     }
 }
 
-/// Configuration for a proxy path.
+/// Configuration for an ASGI application hook.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct AsgiHookConfig {
     matcher: Option<Box<dyn MatcherConfig>>,
+    directory: Str,
     target: Str,
-    code: Str,
 }
 
-#[typetag::serde(name = "redir")]
+#[typetag::serde(name = "asgi")]
 impl HookConfig for AsgiHookConfig {
     fn matcher(&self) -> Option<&dyn MatcherConfig> {
-        self.matcher
-            .as_ref()
-            .map(|m| m.as_ref())
+        self.matcher.as_ref().map(|matcher| matcher.as_ref())
     }
 
     fn boxed_clone(&self) -> Box<dyn HookConfig> {
@@ -117,81 +90,41 @@ impl HookConfig for AsgiHookConfig {
 }
 
 impl AsgiHookConfig {
-    /// Creates a new `AsgiHookConfigBuilder` with default settings.
-    ///
-    /// # Returns
-    ///
-    /// * `AsgiHookConfigBuilder` - The builder.
+    /// Create a builder with the current directory and `app:app` as defaults.
     pub fn builder<'a>() -> AsgiHookConfigBuilder<'a> {
-        AsgiHookConfigBuilder { matcher: None, target: "http://localhost:8080", code: "temporary" }
+        AsgiHookConfigBuilder { matcher: None, directory: ".", target: "app:app" }
     }
 
-    /// Returns the target of the proxy path.
-    ///
-    /// # Returns
-    ///
-    /// * `&str` - The target of the proxy path.
+    /// Return the Python import directory.
+    pub fn directory(&self) -> &str {
+        &self.directory
+    }
+
+    /// Return the configured ASGI target.
     pub fn target(&self) -> &str {
         &self.target
     }
-
-    /// Returns mutable target of the proxy path.
-    ///
-    /// # Returns
-    ///
-    /// * `&mut Str` - The mutable target of the proxy path.
-    pub fn target_mut(&mut self) -> &mut Str {
-        &mut self.target
-    }
-
-    /// Returns the code of the proxy path.
-    ///
-    /// # Returns
-    ///
-    /// * `&str` - The code of the proxy path.
-    pub fn code(&self) -> &str {
-        &self.code
-    }
-
-    /// Returns mutable code of the proxy path.
-    ///
-    /// # Returns
-    ///
-    /// * `&mut Str` - The mutable code of the proxy path.
-    pub fn code_mut(&mut self) -> &mut Str {
-        &mut self.code
-    }
 }
 
-/// Proxy path
+/// Hook that dispatches matching requests to a running Python ASGI worker.
 pub struct AsgiHook {
     config: AsgiHookConfig,
     matcher: Option<Box<dyn Matcher>>,
+    pool: Option<std::sync::Arc<worker_pool::AsgiWorkerPool>>,
 }
 
-unsafe impl Send for AsgiHook {}
-unsafe impl Sync for AsgiHook {}
-
 impl AsgiHook {
-    /// Create a new redir hook with provided configuration
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - The redir hook configuration
-    ///
-    /// # Returns
-    ///
-    /// * `AsgiHook` - The redir hook
-    pub fn new(config: AsgiHookConfig) -> AsgiHook {
-        AsgiHook { matcher: None, config }
+    /// Create a hook from its configuration.
+    pub fn new(config: AsgiHookConfig) -> Self {
+        Self { config, matcher: None, pool: None }
     }
 
-    /// Return reference to the hook configuration
+    /// Return the hook configuration.
     pub fn config(&self) -> &AsgiHookConfig {
         &self.config
     }
 
-    /// Return mutable reference to the hook configuration
+    /// Return mutable hook configuration.
     pub fn config_mut(&mut self) -> &mut AsgiHookConfig {
         &mut self.config
     }
@@ -200,26 +133,28 @@ impl AsgiHook {
 impl Hook for AsgiHook {
     fn init<'a>(&'a mut self) -> VetisFutureResult<'a, ()> {
         Box::pin(async move {
-            let matcher = self
+            self.matcher = self
                 .config
                 .matcher()
                 .map(|matcher_config| matcher_config.boxed_matcher());
-            self.matcher = matcher;
+            self.pool = Some(
+                worker_pool::get_or_start(&self.config.directory, &self.config.target)
+                    .map_err(VetisError::hook)?,
+            );
             Ok(())
         })
     }
 
     fn has_matches(&self, context: &Context) -> bool {
-        if let Some(matcher) = &self.matcher { matcher.is_match(context) } else { true }
+        self.matcher.as_ref().is_none_or(|matcher| matcher.is_match(context))
     }
 
     fn phase(&self) -> HookPhase {
-        HookPhase::Rewrite
+        HookPhase::Content
     }
 
     fn matcher_mut(&mut self) -> Option<&mut Box<dyn Matcher>> {
-        self.matcher
-            .as_mut()
+        self.matcher.as_mut()
     }
 
     fn handle<'a>(
@@ -227,32 +162,41 @@ impl Hook for AsgiHook {
         request: Request,
         _response: Option<Response>,
     ) -> VetisFutureResult<'a, (Request, Option<Response>)> {
-        let future = async move {
-            let status = match self
-                .config
-                .code
-                .as_str()
-            {
-                "temporary" => StatusCode::TEMPORARY_REDIRECT,
-                "permanent" => StatusCode::PERMANENT_REDIRECT,
-                "html" => StatusCode::OK,
-                code => code
-                    .parse::<StatusCode>()
-                    .map_err(|e| VetisError::hook(e.to_compact_string()))?,
-            };
+        Box::pin(async move {
+            let pool = self
+                .pool
+                .as_ref()
+                .ok_or_else(|| VetisError::hook("ASGI hook has not been initialized"))?;
+            let (parts, body) = request.into_parts();
+            let body = body
+                .collect()
+                .await
+                .map_err(|error| VetisError::hook(format!("failed to read request body: {error}")))?
+                .to_bytes();
+            let worker_request = worker::request_for_worker(
+                &parts.method,
+                &parts.uri,
+                parts.version,
+                &parts.headers,
+                body.to_vec(),
+            );
+            let worker_response = pool
+                .call(worker_request)
+                .map_err(VetisError::hook)?;
 
-            let header_value = HeaderValue::from_bytes(
-                self.config
-                    .target
-                    .as_bytes(),
-            )
-            .map_err(|e| VetisError::hook(e.to_compact_string()))?;
-            let response = Response::builder()
-                .header(LOCATION, header_value)
-                .status(status)
-                .empty();
-            Ok((request, Some(response)))
-        };
-        Box::pin(future)
+            let mut response = Response::builder()
+                .status(StatusCode::from_u16(worker_response.status).map_err(|error| {
+                    VetisError::hook(format!("ASGI application returned invalid status: {error}"))
+                })?);
+            for (name, value) in worker_response.headers {
+                let name = http::header::HeaderName::from_bytes(&name)
+                    .map_err(|error| VetisError::hook(error.to_string()))?;
+                let value = HeaderValue::from_bytes(&value)
+                    .map_err(|error| VetisError::hook(error.to_string()))?;
+                response = response.header(name, value);
+            }
+            let response = response.bytes(&worker_response.body);
+            Ok((Request::from_parts(parts, hyper_body_utils::HttpBody::empty()), Some(response)))
+        })
     }
 }
