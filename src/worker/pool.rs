@@ -38,7 +38,10 @@ impl AsgiWorkerPool {
 
     /// Dispatch to one of the pool's already-running workers.
     pub(crate) fn call(&self, request: crate::worker::AsgiRequest) -> Result<AsgiResponse, String> {
-        let index = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        let index = self
+            .next_worker
+            .fetch_add(1, Ordering::Relaxed)
+            % self.workers.len();
         self.workers[index].call(request)
     }
 }
@@ -61,5 +64,8 @@ pub(crate) fn get_or_start(directory: &str, target: &str) -> Result<Arc<AsgiWork
     let mut pools = pools
         .lock()
         .map_err(|_| "ASGI worker pool registry lock was poisoned".to_owned())?;
-    Ok(pools.entry(key).or_insert_with(|| pool.clone()).clone())
+    Ok(pools
+        .entry(key)
+        .or_insert_with(|| pool.clone())
+        .clone())
 }

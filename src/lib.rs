@@ -14,7 +14,6 @@ use vetis::{
 mod callback;
 mod tests;
 mod worker;
-mod worker_pool;
 
 /// Builder for creating `AsgiHookConfig` instances.
 #[derive(Deserialize)]
@@ -48,20 +47,33 @@ impl<'a> AsgiHookConfigBuilder<'a> {
 
     /// Build and validate the hook configuration.
     pub fn build(self) -> VetisResult<AsgiHookConfig> {
-        if self.directory.is_empty() {
+        if self
+            .directory
+            .is_empty()
+        {
             return Err(VetisError::config(ConfigError::Hook(
                 "Directory cannot be empty".to_compact_string(),
             )));
         }
-        if self.target.is_empty() || !self.target.contains(':') {
+        if self
+            .target
+            .is_empty()
+            || !self
+                .target
+                .contains(':')
+        {
             return Err(VetisError::config(ConfigError::Hook(
                 "Target must use the module:callable form".to_compact_string(),
             )));
         }
         Ok(AsgiHookConfig {
             matcher: self.matcher,
-            directory: self.directory.to_compact_string(),
-            target: self.target.to_compact_string(),
+            directory: self
+                .directory
+                .to_compact_string(),
+            target: self
+                .target
+                .to_compact_string(),
         })
     }
 }
@@ -77,7 +89,9 @@ pub struct AsgiHookConfig {
 #[typetag::serde(name = "asgi")]
 impl HookConfig for AsgiHookConfig {
     fn matcher(&self) -> Option<&dyn MatcherConfig> {
-        self.matcher.as_ref().map(|matcher| matcher.as_ref())
+        self.matcher
+            .as_ref()
+            .map(|matcher| matcher.as_ref())
     }
 
     fn boxed_clone(&self) -> Box<dyn HookConfig> {
@@ -110,8 +124,11 @@ impl AsgiHookConfig {
 pub struct AsgiHook {
     config: AsgiHookConfig,
     matcher: Option<Box<dyn Matcher>>,
-    pool: Option<std::sync::Arc<worker_pool::AsgiWorkerPool>>,
+    pool: Option<std::sync::Arc<worker::pool::AsgiWorkerPool>>,
 }
+
+unsafe impl Send for AsgiHook {}
+unsafe impl Sync for AsgiHook {}
 
 impl AsgiHook {
     /// Create a hook from its configuration.
@@ -138,15 +155,22 @@ impl Hook for AsgiHook {
                 .matcher()
                 .map(|matcher_config| matcher_config.boxed_matcher());
             self.pool = Some(
-                worker_pool::get_or_start(&self.config.directory, &self.config.target)
-                    .map_err(VetisError::hook)?,
+                worker::pool::get_or_start(
+                    &self
+                        .config
+                        .directory,
+                    &self.config.target,
+                )
+                .map_err(VetisError::hook)?,
             );
             Ok(())
         })
     }
 
     fn has_matches(&self, context: &Context) -> bool {
-        self.matcher.as_ref().is_none_or(|matcher| matcher.is_match(context))
+        self.matcher
+            .as_ref()
+            .is_none_or(|matcher| matcher.is_match(context))
     }
 
     fn phase(&self) -> HookPhase {
@@ -154,7 +178,8 @@ impl Hook for AsgiHook {
     }
 
     fn matcher_mut(&mut self) -> Option<&mut Box<dyn Matcher>> {
-        self.matcher.as_mut()
+        self.matcher
+            .as_mut()
     }
 
     fn handle<'a>(
@@ -184,10 +209,11 @@ impl Hook for AsgiHook {
                 .call(worker_request)
                 .map_err(VetisError::hook)?;
 
-            let mut response = Response::builder()
-                .status(StatusCode::from_u16(worker_response.status).map_err(|error| {
+            let mut response = Response::builder().status(
+                StatusCode::from_u16(worker_response.status).map_err(|error| {
                     VetisError::hook(format!("ASGI application returned invalid status: {error}"))
-                })?);
+                })?,
+            );
             for (name, value) in worker_response.headers {
                 let name = http::header::HeaderName::from_bytes(&name)
                     .map_err(|error| VetisError::hook(error.to_string()))?;
