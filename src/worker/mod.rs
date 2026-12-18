@@ -1,8 +1,7 @@
 //! ASGI worker implementation.
-
 use pyo3::{
-    Bound, Py, PyResult, Python, pyclass, pymethods,
-    types::{PyBytes, PyDict, PyList, PyModule},
+    Bound, Py, PyAny, PyResult, Python, pyclass, pymethods,
+    types::{PyAnyMethods as _, PyBytes, PyDict, PyList, PyListMethods as _, PyModule},
 };
 use std::{
     net::SocketAddr,
@@ -10,6 +9,8 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
 };
+
+pub(crate) mod pool;
 
 const RUNNER: &std::ffi::CStr = c"\
 async def run(app, scope, receive_callback, send_callback):
@@ -20,7 +21,7 @@ async def run(app, scope, receive_callback, send_callback):
     await app(scope, receive, send)
 ";
 
-struct AsgiRequest {
+pub(crate) struct AsgiRequest {
     method: String,
     scheme: String,
     path: String,
@@ -120,16 +121,32 @@ fn load_app(directory: &str, target: &str) -> Result<Py<PyAny>, String> {
     let (module_name, attribute) = target
         .split_once(':')
         .ok_or_else(|| "ASGI target must use the module:callable form".to_owned())?;
-    if module_name.trim().is_empty() || attribute.trim().is_empty() {
+    if module_name
+        .trim()
+        .is_empty()
+        || attribute
+            .trim()
+            .is_empty()
+    {
         return Err("ASGI target must include a module and callable".to_owned());
     }
 
     Python::attach(|py| -> PyResult<Py<PyAny>> {
         let sys = PyModule::import(py, "sys")?;
         let path = sys.getattr("path")?;
-        path.call_method1("insert", (0, Path::new(directory).to_string_lossy().as_ref()))?;
+        path.call_method1(
+            "insert",
+            (
+                0,
+                Path::new(directory)
+                    .to_string_lossy()
+                    .as_ref(),
+            ),
+        )?;
         let module = PyModule::import(py, module_name)?;
-        Ok(module.getattr(attribute)?.unbind())
+        Ok(module
+            .getattr(attribute)?
+            .unbind())
     })
     .map_err(|error| format!("failed to import ASGI target `{target}`: {error}"))
 }
@@ -142,8 +159,16 @@ fn invoke_app(app: &Py<PyAny>, request: AsgiRequest) -> Result<AsgiResponse, Str
         scope.set_item("http_version", request.http_version)?;
         scope.set_item("method", request.method)?;
         scope.set_item("scheme", request.scheme)?;
-        scope.set_item("path", request.path)?;
-        scope.set_item("raw_path", PyBytes::new(py, request.path.as_bytes()))?;
+        scope.set_item("path", request.path.clone())?;
+        scope.set_item(
+            "raw_path",
+            PyBytes::new(
+                py,
+                request
+                    .path
+                    .as_bytes(),
+            ),
+        )?;
         scope.set_item("query_string", PyBytes::new(py, &request.query_string))?;
 
         let headers = PyList::empty(py);
@@ -152,25 +177,46 @@ fn invoke_app(app: &Py<PyAny>, request: AsgiRequest) -> Result<AsgiResponse, Str
         }
         scope.set_item("headers", headers)?;
         if let Some(client) = request.client {
-            scope.set_item("client", (client.ip().to_string(), client.port()))?;
+            scope.set_item(
+                "client",
+                (
+                    client
+                        .ip()
+                        .to_string(),
+                    client.port(),
+                ),
+            )?;
         }
         if let Some(server) = request.server {
-            scope.set_item("server", (server.ip().to_string(), server.port()))?;
+            scope.set_item(
+                "server",
+                (
+                    server
+                        .ip()
+                        .to_string(),
+                    server.port(),
+                ),
+            )?;
         }
 
         let receive = Py::new(py, AsgiReceive { body: request.body, consumed: false })?;
         let send = Py::new(py, AsgiSend::default())?;
-        let runner = PyModule::from_code(py, RUNNER, c"_vetis_asgi_runner.py", c"_vetis_asgi_runner")?;
-        let coroutine = runner.getattr("run")?.call1((app.bind(py), scope, receive, send))?;
+        let runner = PyModule::from_code(py, RUNNER, c"main.py", c"app")?;
+        let coroutine = runner
+            .getattr("run")?
+            .call1((app.bind(py), scope, receive, send.clone_ref(py)))?;
         PyModule::import(py, "asyncio")?.call_method1("run", (coroutine,))?;
-
         let sent = send.borrow(py);
         if sent.status == 0 {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "ASGI application completed without sending http.response.start",
             ));
         }
-        Ok(AsgiResponse { status: sent.status, headers: sent.headers.clone(), body: sent.body.clone() })
+        Ok(AsgiResponse {
+            status: sent.status,
+            headers: sent.headers.clone(),
+            body: sent.body.clone(),
+        })
     })
     .map_err(|error| format!("ASGI application failed: {error}"))
 }
@@ -206,28 +252,30 @@ impl AsgiSend {
     fn __call__(&mut self, py: Python<'_>, message: &Bound<'_, PyDict>) -> PyResult<()> {
         let kind: String = message
             .get_item("type")?
-            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("ASGI event is missing its type"))?
             .extract()?;
         match kind.as_str() {
             "http.response.start" => {
                 self.status = message
                     .get_item("status")?
-                    .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("response start is missing status"))?
                     .extract()?;
-                if let Some(headers) = message.get_item("headers")? {
-                    for pair in headers.try_iter()? {
-                        let pair = pair?;
-                        let pair = pair.downcast::<pyo3::types::PyTuple>()?;
-                        let name: Vec<u8> = pair.get_item(0)?.extract()?;
-                        let value: Vec<u8> = pair.get_item(1)?.extract()?;
-                        self.headers.push((name, value));
-                    }
+                let headers = message.get_item("headers")?;
+                for pair in headers.try_iter()? {
+                    let pair = pair?;
+                    let pair = pair.cast::<pyo3::types::PyTuple>()?;
+                    let name: Vec<u8> = pair
+                        .get_item(0)?
+                        .extract()?;
+                    let value: Vec<u8> = pair
+                        .get_item(1)?
+                        .extract()?;
+                    self.headers
+                        .push((name, value));
                 }
             }
             "http.response.body" => {
-                if let Some(body) = message.get_item("body")? {
-                    self.body.extend(body.extract::<Vec<u8>>()?);
-                }
+                let body = message.get_item("body")?;
+                self.body
+                    .extend(body.extract::<Vec<u8>>()?);
             }
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -250,13 +298,33 @@ pub(crate) fn request_for_worker(
 ) -> AsgiRequest {
     let headers = headers
         .iter()
-        .map(|(name, value)| (name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec()))
+        .map(|(name, value)| {
+            (
+                name.as_str()
+                    .as_bytes()
+                    .to_vec(),
+                value
+                    .as_bytes()
+                    .to_vec(),
+            )
+        })
         .collect();
     AsgiRequest {
-        method: method.as_str().to_owned(),
-        scheme: uri.scheme_str().unwrap_or("http").to_owned(),
-        path: uri.path().to_owned(),
-        query_string: uri.query().unwrap_or_default().as_bytes().to_vec(),
+        method: method
+            .as_str()
+            .to_owned(),
+        scheme: uri
+            .scheme_str()
+            .unwrap_or("http")
+            .to_owned(),
+        path: uri
+            .path()
+            .to_owned(),
+        query_string: uri
+            .query()
+            .unwrap_or_default()
+            .as_bytes()
+            .to_vec(),
         http_version: match version {
             http::Version::HTTP_10 => "1.0",
             http::Version::HTTP_11 => "1.1",
