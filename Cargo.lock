@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "vetis-asgi"
-version = "0.1.0-beta.1"
+version = "0.1.0-dev.1"
 dependencies = [
  "cel",
  "crossfire",
