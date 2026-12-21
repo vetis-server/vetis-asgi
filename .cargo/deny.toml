@@ -6,5 +6,5 @@ allow = [
     "Zlib",
     "ISC",
     "BSD-3-Clause",
-    "LLVM-exception",
+    "Apache-2.0 WITH LLVM-exception",
 ]
