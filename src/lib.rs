@@ -11,7 +11,6 @@ use vetis::{
     matcher::{Matcher, MatcherConfig},
 };
 
-mod callback;
 mod tests;
 mod worker;
 
@@ -20,7 +19,7 @@ mod worker;
 pub struct AsgiHookConfigBuilder<'a> {
     matcher: Option<Box<dyn MatcherConfig>>,
     directory: &'a str,
-    target: &'a str,
+    application: &'a str,
 }
 
 impl<'a> AsgiHookConfigBuilder<'a> {
@@ -40,8 +39,8 @@ impl<'a> AsgiHookConfigBuilder<'a> {
     }
 
     /// Set the ASGI application as `module:callable` (for example `myapp:app`).
-    pub fn target(mut self, target: &'a str) -> Self {
-        self.target = target;
+    pub fn application(mut self, application: &'a str) -> Self {
+        self.application = application;
         self
     }
 
@@ -56,10 +55,10 @@ impl<'a> AsgiHookConfigBuilder<'a> {
             )));
         }
         if self
-            .target
+            .application
             .is_empty()
             || !self
-                .target
+                .application
                 .contains(':')
         {
             return Err(VetisError::config(ConfigError::Hook(
@@ -71,8 +70,8 @@ impl<'a> AsgiHookConfigBuilder<'a> {
             directory: self
                 .directory
                 .to_compact_string(),
-            target: self
-                .target
+            application: self
+                .application
                 .to_compact_string(),
         })
     }
@@ -83,7 +82,7 @@ impl<'a> AsgiHookConfigBuilder<'a> {
 pub struct AsgiHookConfig {
     matcher: Option<Box<dyn MatcherConfig>>,
     directory: Str,
-    target: Str,
+    application: Str,
 }
 
 #[typetag::serde(name = "asgi")]
@@ -106,7 +105,7 @@ impl HookConfig for AsgiHookConfig {
 impl AsgiHookConfig {
     /// Create a builder with the current directory and `app:app` as defaults.
     pub fn builder<'a>() -> AsgiHookConfigBuilder<'a> {
-        AsgiHookConfigBuilder { matcher: None, directory: ".", target: "app:app" }
+        AsgiHookConfigBuilder { matcher: None, directory: ".", application: "main:app" }
     }
 
     /// Return the Python import directory.
@@ -114,9 +113,9 @@ impl AsgiHookConfig {
         &self.directory
     }
 
-    /// Return the configured ASGI target.
-    pub fn target(&self) -> &str {
-        &self.target
+    /// Return the configured ASGI application.
+    pub fn application(&self) -> &str {
+        &self.application
     }
 }
 
@@ -159,7 +158,9 @@ impl Hook for AsgiHook {
                     &self
                         .config
                         .directory,
-                    &self.config.target,
+                    &self
+                        .config
+                        .application,
                 )
                 .map_err(VetisError::hook)?,
             );

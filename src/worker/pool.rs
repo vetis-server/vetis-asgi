@@ -1,5 +1,4 @@
 //! ASGI worker pool and process-wide pool registry.
-
 use crate::worker::{AsgiResponse, AsgiWorker};
 use std::{
     collections::HashMap,
@@ -9,8 +8,10 @@ use std::{
     },
 };
 
-static WORKER_POOLS: OnceLock<Mutex<HashMap<(String, String), Arc<AsgiWorkerPool>>>> =
-    OnceLock::new();
+/// Worker pool type alias
+type WorkerPool = OnceLock<Mutex<HashMap<(String, String), Arc<AsgiWorkerPool>>>>;
+
+static WORKER_POOLS: WorkerPool = OnceLock::new();
 
 fn registry() -> &'static Mutex<HashMap<(String, String), Arc<AsgiWorkerPool>>> {
     WORKER_POOLS.get_or_init(|| Mutex::new(HashMap::new()))
